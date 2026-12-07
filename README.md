@@ -1,6 +1,10 @@
 # ChargeSpot
 
-An EV charging station management prototype for CS 1350, Team 4, based on the project report and sprint backlog.
+**CS 1350 Software Engineering | Team 4**
+
+ChargeSpot is a web prototype for managing EV charging stations. Drivers can find a compatible charger, reserve it, check in, and pay for a simulated charging session. Administrators can manage stations, monitor sessions, and review reports.
+
+Charging hardware, email delivery, and payments are simulated for the course demonstration.
 
 ## Start the application
 
@@ -19,17 +23,6 @@ Open **http://127.0.0.1:3000**. On Windows you can also double-click `start.cmd`
 
 The demo buttons prefill these accounts. Example data includes six Riyadh stations, eighteen chargers, a saved vehicle, a test payment method, and a labelled historical session. These stations are demonstration data, not a verified directory.
 
-## Features
-
-- Driver registration and simulated email verification, sign-in, password reset, profile and vehicle management.
-- Station discovery with location, connector, price, distance, and availability filters.
-- Reservations, check-in codes, modification, cancellation, reminders, and automatic no-show release.
-- Simulated charger status, heartbeats, lock acknowledgements, energy readings, and charging sessions.
-- Fixed booking tariffs, simulated payments, outstanding balances, payment disputes, history, and receipts.
-- Administrator station/charger/account management, dashboard, daily/weekly/monthly reports and CSV export.
-- Maintenance scheduling, activity log, and database backup/restore.
-- Responsive driver interface and administrator dashboard sharing one backend and relational database.
-
 ## Demonstrate the charging journey
 
 1. Sign in as the driver and open a station.
@@ -40,6 +33,17 @@ The demo buttons prefill these accounts. Example data includes six Riyadh statio
 6. Sign in as the administrator to inspect sessions, reports, and the activity log.
 
 The administrator's **IoT simulator** can advance time, disable lock acknowledgements, or report faults. Advancing time affects all reservations and sessions.
+
+## Features
+
+- Driver registration and simulated email verification, sign-in, password reset, profile and vehicle management.
+- Station discovery with location, connector, price, distance, and availability filters.
+- Reservations, check-in codes, modification, cancellation, reminders, and automatic no-show release.
+- Simulated charger status, heartbeats, lock acknowledgements, energy readings, and charging sessions.
+- Fixed booking tariffs, simulated payments, outstanding balances, payment disputes, history, and receipts.
+- Administrator station/charger/account management, dashboard, daily/weekly/monthly reports and CSV export.
+- Maintenance scheduling, activity log, and database backup/restore.
+- Responsive driver interface and administrator dashboard sharing one backend and relational database.
 
 ## Booking policy
 
