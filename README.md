@@ -96,6 +96,20 @@ Set `PORT`, `HOST`, or `DATA_DIR` as environment variables when needed. Defaults
 
 ## Scope and limitations
 
+### Netlify frontend publishing
+
+The repository includes `netlify.toml` so Netlify publishes the frontend from `public/`, where `index.html` and the browser assets live. There is no frontend compilation step. Publishing the repository root instead of `public/` can produce Netlify's default 404 page.
+
+If configuring the site manually, use these settings and redeploy:
+
+| Netlify setting | Value |
+| --- | --- |
+| Base directory | Repository root (leave blank) |
+| Build command | Leave blank |
+| Publish directory | `public` |
+
+This configuration publishes the frontend only. It does not start `server/index.js` or deploy the API/database. Authentication, reservations, and other data operations need a deployed backend. Running `npm start` as a Netlify build command does not provide that backend. A complete Netlify migration also needs a supported server entry point, durable shared storage instead of the local SQLite file, a stable signing secret, and scheduled jobs compatible with the hosting lifecycle.
+
 This is a local course prototype. Charging hardware, the MQTT-style topic broker, email delivery, and payments are simulated. No real money moves. The driver interface is a mobile-friendly web app with an install manifest, not a compiled Android/iOS application.
 
 OpenStreetMap maps require internet access. Address lookup first matches stored landmarks and can fall back to an external geocoder. Manual coordinates are supported. Distances are straight-line estimates and drive times are approximate.

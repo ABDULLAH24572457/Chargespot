@@ -1,0 +1,8 @@
+# Publish the frontend from the directory containing index.html.
+# The Node.js API and persistent database require a separate deployment setup.
+[build]
+  command = ""
+  publish = "public"
+
+[build.environment]
+  NODE_VERSION = "24"
