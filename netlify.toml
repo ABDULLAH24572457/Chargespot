@@ -1,8 +1,13 @@
-# Publish the frontend from the directory containing index.html.
-# The Node.js API and persistent database require a separate deployment setup.
+# Serve the frontend and bundle the API and scheduled maintenance functions.
 [build]
-  command = ""
+  # Pin the deployment-only SDK; keep local npm ci and its lockfile unchanged.
+  command = "npm install --no-save --package-lock=false @netlify/blobs@11.1.12"
   publish = "public"
 
 [build.environment]
   NODE_VERSION = "24"
+
+[functions]
+  directory = "netlify/functions"
+  node_bundler = "esbuild"
+  included_files = ["server/schema.sql"]

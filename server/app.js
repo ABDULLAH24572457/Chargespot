@@ -20,9 +20,9 @@ export function createApp(options={}) {
   }
   const secret=options.secret||process.env.JWT_SECRET||secretFor(dataDir);
   const service=new ChargeSpot(db,{dataDir,...options});
-  const sessions=new Map();
+  const sessions=options.rateLimits||new Map();
   const send=(res,status,body,headers={})=>{res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store',...headers});res.end(typeof body==='string'||Buffer.isBuffer(body)?body:JSON.stringify(body));};
-  const cookie=(token,remember)=>`chargespot=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${token?(remember?604800:28800):0}${production?'; Secure':''}`;
+  const cookie=(token,remember)=>`chargespot=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${token?(remember?604800:28800):0}${(options.secureCookies??production)?'; Secure':''}`;
   const authenticate=req=>{
     const bearer=req.headers.authorization?.startsWith('Bearer ')?req.headers.authorization.slice(7):null;
     const token=bearer||req.headers.cookie?.split(';').map(s=>s.trim()).find(s=>s.startsWith('chargespot='))?.slice(11);

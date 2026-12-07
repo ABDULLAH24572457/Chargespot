@@ -84,6 +84,8 @@ The tests cover authentication, ownership and role boundaries, overlapping booki
 | `server/database.js` | Database initialization and demonstration data |
 | `server/security.js` | Password hashing and JWT signing/verification |
 | `server/adapters.js` | IoT simulation, payment simulation, and distance calculation |
+| `server/cloud.js` | Netlify request adapter and atomic snapshot persistence |
+| `netlify/functions/` | Hosted API and scheduled maintenance entry points |
 | `tests/` | Domain, HTTP API, and frontend tests |
 
 Reservations use `BEGIN IMMEDIATE` transactions and database overlap triggers. Physical charger status is separate from future reservations. Monetary amounts are stored in integer halalas. Passwords use salted scrypt hashes. JWTs are carried in HttpOnly/SameSite cookies, and protected requests recheck account status and token version.
@@ -96,22 +98,34 @@ Set `PORT`, `HOST`, or `DATA_DIR` as environment variables when needed. Defaults
 
 ## Scope and limitations
 
-### Netlify frontend publishing
+### Netlify deployment
 
-The repository includes `netlify.toml` so Netlify publishes the frontend from `public/`, where `index.html` and the browser assets live. There is no frontend compilation step. Publishing the repository root instead of `public/` can produce Netlify's default 404 page.
+The repository includes `netlify.toml` to publish `public/` and bundle the API and maintenance functions. Deploy the complete Git repository, not a drag-and-drop copy of `public/`. No separate database account or API key is required: the functions use Netlify's built-in Blobs access.
 
 If configuring the site manually, use these settings and redeploy:
 
 | Netlify setting | Value |
 | --- | --- |
 | Base directory | Repository root (leave blank) |
-| Build command | Leave blank |
+| Build command | Use the command in `netlify.toml` |
 | Publish directory | `public` |
+| Functions directory | `netlify/functions` |
+| Node.js version | `24` |
 
-This configuration publishes the frontend only. It does not start `server/index.js` or deploy the API/database. Authentication, reservations, and other data operations need a deployed backend. Running `npm start` as a Netlify build command does not provide that backend. A complete Netlify migration also needs a supported server entry point, durable shared storage instead of the local SQLite file, a stable signing secret, and scheduled jobs compatible with the hosting lifecycle.
+The build command installs the deployment-only `@netlify/blobs@11.1.12` SDK without changing the local dependency lockfile. Its download and the actual Netlify function bundle require network access at build time. Local `npm ci` and `npm test` do not need that SDK: cloud-adapter tests inject a store with the documented atomic read/write contract.
+
+After deploying, `/api/health` must return JSON with `hosting: "netlify-functions"`. Netlify's Functions page should list `api` and the scheduled `maintenance` function. If the API URL returns HTML, verify that the complete repository and `netlify.toml` were deployed and that the functions were bundled.
+
+The API restores the latest SQLite snapshot into a unique temporary directory for each invocation. It applies the existing business rules, closes/checkpoints the database, and saves the snapshot to a site-wide Netlify Blobs store. Writes use strong reads and conditional ETag updates. A competing update retries against fresh data and repeats validation, so two invocations cannot both commit overlapping reservations. The response is returned only after durable storage acknowledges the winning snapshot. The signing secret and rate-limit state are stored with that snapshot, while backup files are separate immutable blobs. No database bytes or signing secrets are published as static assets.
+
+Scheduled maintenance runs once per minute on the production deploy, updating metering, reminders, no-shows, and daily backups. Regular API requests also catch up metering and expired reservations. The existing local `npm start` mode continues to use the `data/` directory.
+
+This is a shared course demonstration with the documented demo driver and administrator accounts. All visitors share its data. Use test information only. Replace the demonstration access model before using it with real customers. Snapshot storage is intended for a small demonstration; a large, busy network should use a dedicated shared SQL database rather than uploading a complete snapshot for each request.
+
+The cloud adapter's tests verify cold-start persistence, role restrictions, concurrent reservations, payment idempotency, metering between invocations, no-show scheduling, backup recovery, and storage failures. These tests use an in-memory implementation of the storage contract; they do not prove a live Netlify deployment. The deployment must still be checked after a successful build.
 
 This is a local course prototype. Charging hardware, the MQTT-style topic broker, email delivery, and payments are simulated. No real money moves. The driver interface is a mobile-friendly web app with an install manifest, not a compiled Android/iOS application.
 
 OpenStreetMap maps require internet access. Address lookup first matches stored landmarks and can fall back to an external geocoder. Manual coordinates are supported. Distances are straight-line estimates and drive times are approximate.
 
-Hosted HTTPS deployment, measured 99% uptime, real MQTT transport, external email/SMS delivery, and horizontal multi-instance operation have not been established. This SQLite implementation is intended for one application instance. Production mode disables simulated token delivery and clock controls and requires initial administrator environment variables; a real delivery adapter and HTTPS setup remain necessary. Do not expose the demonstration accounts publicly.
+Measured 99% uptime, high-load performance, real MQTT transport, and external email/SMS delivery have not been established. Local production mode disables simulated token delivery and clock controls and requires initial administrator environment variables; the Netlify adapter deliberately runs the course demonstration mode described above.

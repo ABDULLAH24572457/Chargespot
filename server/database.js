@@ -9,7 +9,8 @@ export function openDatabase(path) {
   if(path!==':memory:') mkdirSync(dirname(path),{recursive:true});
   const db=new DatabaseSync(path);
   db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;');
-  db.exec(readFileSync(join(here,'schema.sql'),'utf8'));
+  const schemaPath=existsSync(join(here,'schema.sql'))?join(here,'schema.sql'):join(process.cwd(),'server','schema.sql');
+  db.exec(readFileSync(schemaPath,'utf8'));
   return db;
 }
 export function secretFor(dataDir) {
