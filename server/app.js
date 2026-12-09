@@ -32,7 +32,7 @@ export function createApp(options={}) {
   const readBody=async req=>{let value='',size=0;for await(const part of req){size+=part.length;ensure(size<=65536,'Request is too large.',413);value+=part;}if(!value)return {};ensure(req.headers['content-type']?.includes('application/json'),'Send JSON content.',415);try{return JSON.parse(value);}catch{throw new AppError('Request body is not valid JSON.');}};
   const server=createServer(async(req,res)=>{
     res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');res.setHeader('X-Frame-Options','DENY');res.setHeader('Permissions-Policy','geolocation=(self), camera=(), microphone=()');
-    res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-src https://www.openstreetmap.org; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
+    res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: https://*.basemaps.cartocdn.com https://*.tile.openstreetmap.org https://unpkg.com; connect-src 'self'; frame-src https://www.openstreetmap.org; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
     if(production)res.setHeader('Strict-Transport-Security','max-age=31536000');
     try{
       const url=new URL(req.url,'http://localhost'),path=url.pathname,method=req.method;
