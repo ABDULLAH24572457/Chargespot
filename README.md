@@ -126,6 +126,7 @@ The cloud adapter's tests verify cold-start persistence, role restrictions, conc
 
 This is a local course prototype. Charging hardware, the MQTT-style topic broker, email delivery, and payments are simulated. No real money moves. The driver interface is a mobile-friendly web app with an install manifest, not a compiled Android/iOS application.
 
+
 OpenStreetMap maps require internet access. Address lookup first matches stored landmarks and can fall back to an external geocoder. Manual coordinates are supported. Distances are straight-line estimates and drive times are approximate.
 
 Measured 99% uptime, high-load performance, real MQTT transport, and external email/SMS delivery have not been established. Local production mode disables simulated token delivery and clock controls and requires initial administrator environment variables; the Netlify adapter deliberately runs the course demonstration mode described above.
