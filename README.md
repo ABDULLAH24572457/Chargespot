@@ -122,7 +122,7 @@ After deploying, `/api/health` must return JSON with `hosting: "netlify-function
 
 The API restores the latest SQLite snapshot into a unique temporary directory for each invocation. It applies the existing business rules, closes/checkpoints the database, and saves the snapshot to a site-wide Netlify Blobs store. Writes use strong reads and conditional ETag updates. A competing update retries against fresh data and repeats validation, so two invocations cannot both commit overlapping reservations. The response is returned only after durable storage acknowledges the winning snapshot. The signing secret and rate-limit state are stored with that snapshot, while backup files are separate immutable blobs. No database bytes or signing secrets are published as static assets.
 
-Scheduled maintenance runs once per minute on the production deploy, updating metering, reminders, no-shows, and daily backups. Regular API requests also catch up metering and expired reservations. The existing local `npm start` mode continues to use the `data/` directory.
+Scheduled maintenance runs once per minute on the production deploy, updating metering, reminders, no-shows, and daily backups. Regular API requests also catch up metering and expired reservations. The existing local `npm start` mode continues to use the .`data/` directory.
 
 This is a shared course demonstration with the documented demo driver and administrator accounts. All visitors share its data. Use test information only. Replace the demonstration access model before using it with real customers. Snapshot storage is intended for a small demonstration; a large, busy network should use a dedicated shared SQL database rather than uploading a complete snapshot for each request.
 
