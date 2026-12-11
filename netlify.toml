@@ -10,4 +10,4 @@
 [functions]
   directory = "netlify/functions"
   node_bundler = "esbuild"
-  included_files = ["server/schema.sql"]
+  included_files = ["server/schema.sql", "server/fonts/**"]

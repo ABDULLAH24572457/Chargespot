@@ -73,6 +73,16 @@ CREATE TABLE IF NOT EXISTS audit (
  created_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS push_subscriptions (
+ id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), endpoint TEXT NOT NULL UNIQUE,
+ p256dh TEXT NOT NULL, auth TEXT NOT NULL, created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_deliveries (
+ id INTEGER PRIMARY KEY, subscription_id INTEGER NOT NULL REFERENCES push_subscriptions(id) ON DELETE CASCADE,
+ notification_id INTEGER NOT NULL REFERENCES notifications(id), reservation_id TEXT NOT NULL REFERENCES reservations(id),
+ start_at INTEGER NOT NULL, sent_at INTEGER, attempts INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(subscription_id,notification_id)
+);
 CREATE TRIGGER IF NOT EXISTS prevent_charger_overlap_insert BEFORE INSERT ON reservations
 WHEN NEW.status IN ('confirmed','checked_in') AND EXISTS(
  SELECT 1 FROM reservations r WHERE r.charger_id=NEW.charger_id AND r.status IN ('confirmed','checked_in')

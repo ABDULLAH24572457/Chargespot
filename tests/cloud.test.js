@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCloudHandler } from '../server/cloud.js';
+import { createECDH, randomBytes } from 'node:crypto';
 
 class MemoryBlobs {
   values=new Map();revision=0;conflicts=0;
@@ -72,4 +73,25 @@ test('Netlify storage failure returns JSON and does not falsely acknowledge a wr
   const store=new MemoryBlobs(),c=client(store),cookie=await c.login();const original=store.setJSON.bind(store);store.setJSON=async()=>{throw new Error('Simulated durable storage outage');};
   const failed=await c.send('/api/profile','PUT',{name:'Unsaved',email:'driver@chargespot.demo',phone:'+966500000002'},cookie);assert.equal(failed.status,503);assert.match(failed.body().error,/save/);
   store.setJSON=original;assert.equal((await c.send('/api/state','GET',null,cookie)).body().user.name,'Abdullah');
+});
+
+test('quiet workspace reads avoid snapshot uploads while mutations remain durable',async()=>{
+  const now=Date.now(),store=new MemoryBlobs(),c=client(store,()=>now),cookie=await c.login();
+  const writes=store.revision;
+  for(let i=0;i<3;i++){const r=await c.send('/api/workspace?page=find','GET',null,cookie);assert.equal(r.status,200,r.raw);assert.ok(r.body().stations.length);}
+  assert.equal(store.revision,writes,'Reading a quiet workspace must not upload the database');
+  const changed=await c.send('/api/profile','PUT',{name:'Saved change',email:'driver@chargespot.demo',phone:'+966500000002'},cookie);assert.equal(changed.status,200,changed.raw);assert.ok(store.revision>writes);
+  assert.equal((await c.send('/api/workspace','GET',null,cookie)).body().user.name,'Saved change');
+});
+
+test('background maintenance pushes the code at 10 minutes, leases concurrent sends, and persists delivery status',async()=>{
+  let now=Date.now(),sent=0;const store=new MemoryBlobs(),c=client(store,()=>now),cookie=await c.login();
+  const receiver=createECDH('prime256v1');receiver.generateKeys();
+  const sub={endpoint:'https://fcm.googleapis.com/fcm/send/cloud-test',keys:{p256dh:receiver.getPublicKey().toString('base64url'),auth:randomBytes(16).toString('base64url')}};
+  assert.equal((await c.send('/api/push/subscription','POST',sub,cookie)).status,200);
+  const r=await c.send('/api/reservations','POST',{charger_id:1,vehicle_id:1,start_at:now+20*60000,end_at:now+80*60000},cookie);assert.equal(r.status,201,r.raw);
+  const handler=()=>createCloudHandler({store,clock:()=>now,pushSender:async(subscription,payload)=>{sent++;assert.equal(subscription.endpoint,sub.endpoint);assert.ok(payload.body.includes(r.body().code));return {ok:true,status:201};}});
+  now+=9*60000;assert.equal((await handler()(null,{scheduled:true})).status,204);assert.equal(sent,0);
+  now+=60000;const outcomes=await Promise.all([handler()(null,{scheduled:true}),handler()(null,{scheduled:true})]);assert.ok(outcomes.every(r=>r.status===204));assert.equal(sent,1);
+  now+=60000;assert.equal((await handler()(null,{scheduled:true})).status,204);assert.equal(sent,1,'A delivered reminder must not repeat');
 });

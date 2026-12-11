@@ -5,10 +5,13 @@ import { fileURLToPath } from 'node:url';
 import { openDatabase, seed, secretFor } from './database.js';
 import { ChargeSpot, AppError, ensure, publicUser, text } from './service.js';
 import { signJWT, verifyJWT, hashPassword } from './security.js';
+import { STATION_DIRECTORY } from './catalogue.js';
+import { DocumentPDF, receiptPDF, reportPDF, pdfDate } from './pdf.js';
+import { vapidKeys, validateSubscription, pendingPush, deliverPush, recordPushResults } from './push.js';
 
 const project=resolve(dirname(fileURLToPath(import.meta.url)),'..');
 const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const csv=value=>`"${String(value).replaceAll('"','""')}"`;
+
 export function createApp(options={}) {
   const dataDir=resolve(options.dataDir||process.env.DATA_DIR||join(project,'data'));
   const production=options.production??process.env.NODE_ENV==='production';
@@ -30,6 +33,12 @@ export function createApp(options={}) {
     ensure(u.status==='active'&&u.token_version===p.ver&&u.role===p.role,'Your session has ended. Sign in again.',401);return u;
   };
   const readBody=async req=>{let value='',size=0;for await(const part of req){size+=part.length;ensure(size<=65536,'Request is too large.',413);value+=part;}if(!value)return {};ensure(req.headers['content-type']?.includes('application/json'),'Send JSON content.',415);try{return JSON.parse(value);}catch{throw new AppError('Request body is not valid JSON.');}};
+  const stateFor=u=>({user:publicUser(service.user(u.id)),now:service.now(),config:service.config,prototype:!production,
+    vehicles:service.all('SELECT * FROM vehicles WHERE user_id=?',u.id),methods:service.all('SELECT * FROM methods WHERE user_id=?',u.id),
+    notifications:service.all('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100',u.id),...service.history(u)});
+  const pdfSend=(res,bytes,name)=>send(res,200,bytes,{'Content-Type':'application/pdf','Content-Disposition':`attachment; filename="${name}.pdf"`});
+  let pushBusy=false;
+  const flushPush=async()=>{if(pushBusy)return;pushBusy=true;try{const jobs=pendingPush(service);if(jobs.length)recordPushResults(service,await deliverPush(jobs,secret,options.pushSender));}finally{pushBusy=false;}};
   const server=createServer(async(req,res)=>{
     res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','strict-origin-when-cross-origin');res.setHeader('X-Frame-Options','DENY');res.setHeader('Permissions-Policy','geolocation=(self), camera=(), microphone=()');
     res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self' https://unpkg.com; style-src 'self' 'unsafe-inline' https://unpkg.com; img-src 'self' data: https://*.basemaps.cartocdn.com https://*.tile.openstreetmap.org https://unpkg.com; connect-src 'self'; frame-src https://www.openstreetmap.org; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'");
@@ -60,7 +69,37 @@ export function createApp(options={}) {
       if(path==='/api/auth/reset'&&method==='POST')return send(res,200,service.reset(b));
       const u=authenticate(req);
       if(path==='/api/auth/logout'&&method==='POST'){service.run('UPDATE users SET token_version=token_version+1 WHERE id=?',u.id);return send(res,200,{message:'Signed out.'},{'Set-Cookie':cookie('',false)});}
-      if(path==='/api/state'&&method==='GET'){service.tick();return send(res,200,{user:publicUser(service.user(u.id)),now:service.now(),config:service.config,prototype:!production,vehicles:service.all('SELECT * FROM vehicles WHERE user_id=?',u.id),methods:service.all('SELECT * FROM methods WHERE user_id=?',u.id),notifications:service.all('SELECT * FROM notifications WHERE user_id=? ORDER BY id DESC LIMIT 100',u.id),...service.history(u)});}
+      if((path==='/api/state'||path==='/api/workspace')&&method==='GET'){
+        if(options.tickOnRead!==false)service.tick();
+        const state=stateFor(u);if(path==='/api/state')return send(res,200,state);
+        const filter=u.role==='admin'?{}:q;
+        // Default discovery to the first saved car, but allow an explicit All vehicles choice.
+        if(u.role==='driver'&&filter.vehicle_id===undefined&&state.vehicles.length)filter.vehicle_id=String(state.vehicles[0].id);
+        const result={...state,stations:service.stations(u,filter),stationDirectory:STATION_DIRECTORY,selectedVehicleId:filter.vehicle_id||'',reservationStations:[]};
+        const bookedIds=new Set(state.reservations.filter(r=>r.status==='confirmed').map(r=>r.station_id));
+        result.reservationStations=service.all('SELECT * FROM stations').filter(s=>bookedIds.has(s.id)).map(s=>({...s,chargers:service.all('SELECT * FROM chargers WHERE station_id=?',s.id).map(c=>service.chargerView({...c,station_active:s.active,station_name:s.name}))}));
+        if(u.role==='admin'){
+          const page=!q.page||q.page==='find'?'overview':q.page;
+          if(page==='overview'){result.dashboard=service.dashboard(u);result.disputes=service.all('SELECT se.*,u.name user_name FROM sessions se JOIN users u ON u.id=se.user_id WHERE se.disputed=1');}
+          if(page==='users')result.users=service.all('SELECT * FROM users').map(publicUser);
+          if(page==='reports')result.report=service.report(u,q.period||'weekly');
+          if(page==='simulator')result.events=service.iot.events;
+          if(page==='backups')result.backups=service.backups(u);
+          if(page==='audit')result.audit=service.all('SELECT * FROM audit ORDER BY id DESC LIMIT 300');
+        }
+        return send(res,200,result);
+      }
+      if(path==='/api/station-directory'&&method==='GET')return send(res,200,STATION_DIRECTORY);
+      if(path==='/api/push/config'&&method==='GET')return send(res,200,{publicKey:vapidKeys(secret).publicKey});
+      if(path==='/api/push/subscription'&&method==='POST'){
+        let subscription;try{subscription=validateSubscription(b);}catch(error){throw new AppError(error.message);}
+        const existing=service.one('SELECT * FROM push_subscriptions WHERE endpoint=?',subscription.endpoint);
+        ensure(existing||service.one('SELECT count(*) n FROM push_subscriptions WHERE user_id=?',u.id).n<10,'A maximum of 10 notification devices is allowed.');
+        service.tx(()=>{if(existing&&existing.user_id!==u.id)service.run('DELETE FROM push_subscriptions WHERE id=?',existing.id);
+          service.run('INSERT INTO push_subscriptions(user_id,endpoint,p256dh,auth,created_at) VALUES(?,?,?,?,?) ON CONFLICT(endpoint) DO UPDATE SET p256dh=excluded.p256dh,auth=excluded.auth',u.id,subscription.endpoint,subscription.keys.p256dh,subscription.keys.auth,Date.now());});
+        return send(res,200,{message:'10-minute reminders enabled on this device.'});
+      }
+      if(path==='/api/push/subscription'&&method==='DELETE'){service.run('DELETE FROM push_subscriptions WHERE endpoint=? AND user_id=?',String(b.endpoint||''),u.id);return send(res,200,{message:'Device reminders disabled.'});}
       if(path==='/api/profile'&&method==='PUT')return send(res,200,service.updateProfile(u,b));
       if(path==='/api/vehicles'&&method==='POST')return send(res,201,service.vehicle(u,b));
       let m=path.match(/^\/api\/vehicles\/(\d+)$/);
@@ -84,7 +123,7 @@ export function createApp(options={}) {
         const s=service.own('sessions',m[1],u);ensure(s.status==='unpaid','Only unpaid sessions can be disputed.');const reason=text(b.reason,'Dispute reason',5,300);service.tx(()=>{service.run('UPDATE sessions SET disputed=1 WHERE id=?',s.id);service.audit(u.id,'payment.disputed',s.id,{reason});});return send(res,200,{message:'Dispute sent to administrator. Payment is paused.'});
       }
       m=path.match(/^\/api\/receipts\/([^/]+)$/);
-      if(m&&method==='GET'){const payment=service.own('payments',m[1],u);ensure(payment.status==='paid','Payment has not succeeded.');const session=service.own('sessions',payment.session_id,u);const c=service.charger(session.charger_id);return send(res,200,`<!doctype html><html><meta charset="utf-8"><title>ChargeSpot Receipt</title><body style="font:16px system-ui;max-width:640px;margin:60px auto;padding:24px"><h1>ChargeSpot</h1><h2>Simulated payment receipt</h2><p>${escape(payment.id)}</p><p>${escape(u.name)} · ${escape(u.email)}</p><p>${escape(c.station_name)} · ${escape(c.label)}</p><hr><p>Energy: ${session.energy.toFixed(3)} kWh</p><p>Tariff: SAR ${(session.tariff/100).toFixed(2)}/kWh</p><h2>Total: SAR ${(payment.amount/100).toFixed(2)}</h2><p>Test method ending ${escape(payment.last4)}</p><p>${escape(new Date(payment.created_at).toLocaleString('en-GB',{timeZone:'Asia/Riyadh'}))} (Riyadh)</p><hr><p>No real money was transferred.</p></body></html>`,{'Content-Type':'text/html; charset=utf-8','Content-Disposition':`attachment; filename="receipt-${payment.id}.html"`});}
+      if(m&&method==='GET'){const payment=service.own('payments',m[1],u);ensure(payment.status==='paid','Payment has not succeeded.');const session=service.own('sessions',payment.session_id,u);return pdfSend(res,receiptPDF(payment,session,service.charger(session.charger_id),u),'receipt-'+payment.id);}
       if(path==='/api/notifications/read'&&method==='POST'){service.run('UPDATE notifications SET read=1 WHERE user_id=?',u.id);return send(res,200,{message:'Notifications marked read.'});}
       if(path.startsWith('/api/admin/')){
         service.admin(u);
@@ -96,13 +135,22 @@ export function createApp(options={}) {
         if(path==='/api/admin/maintenance'&&method==='POST')return send(res,201,service.scheduleMaintenance(u,b));
         if(path==='/api/admin/users'&&method==='GET')return send(res,200,service.all('SELECT * FROM users').map(publicUser));
         m=path.match(/^\/api\/admin\/users\/(\d+)$/);if(m&&method==='PUT')return send(res,200,service.manageUser(u,m[1],b));
-        if(path==='/api/admin/report'&&method==='GET'){const report=service.report(u,q.period);if(q.format==='csv'){const columns=['station','charger','sessions','kwh','hours','utilization','revenue'];return send(res,200,[columns.join(','),...report.rows.map(row=>columns.map(c=>csv(row[c])).join(','))].join('\r\n'),{'Content-Type':'text/csv; charset=utf-8','Content-Disposition':`attachment; filename="chargespot-${report.period}.csv"`});}return send(res,200,report);}
+        if(path==='/api/admin/report'&&method==='GET'){const report=service.report(u,q.period);if(q.format)return pdfSend(res,reportPDF(report),'chargespot-'+report.period);return send(res,200,report);}
+        if(path==='/api/admin/audit/export'&&method==='GET'){
+          const pdf=new DocumentPDF('Activity log',pdfDate(service.now()),'ChargeSpot / Administrator activity');
+          pdf.table(['Date (Riyadh)','Action','Record'],service.all('SELECT * FROM audit ORDER BY id DESC LIMIT 300').map(r=>[pdfDate(r.created_at),r.action,r.entity]),[165,190,156]);return pdfSend(res,pdf.bytes(),'chargespot-activity-log');
+        }
         if(path==='/api/admin/simulator'&&method==='GET')return send(res,200,{now:service.now(),events:service.iot.events});
         if(path==='/api/admin/advance'&&method==='POST'){ensure(!production,'Clock controls are disabled in production.');return send(res,200,service.advance(u,b.minutes));}
         if(path==='/api/admin/backups'&&method==='GET')return send(res,200,service.backups(u));
         if(path==='/api/admin/backups'&&method==='POST')return send(res,201,service.backup(u));
         if(path==='/api/admin/restore'&&method==='POST')return send(res,200,service.restore(u,b));
-        m=path.match(/^\/api\/admin\/backups\/([^/]+)$/);if(m&&method==='GET'){ensure(service.backups(u).some(f=>f.name===m[1]),'Backup not found.',404);return send(res,200,readFileSync(join(dataDir,'backups',m[1])),{'Content-Type':'application/vnd.sqlite3','Content-Disposition':`attachment; filename="${m[1]}"`});}
+        m=path.match(/^\/api\/admin\/backups\/([^/]+)$/);if(m&&method==='GET'){
+          const backup=service.backups(u).find(f=>f.name===m[1]);ensure(backup,'Backup not found.',404);
+          const pdf=new DocumentPDF('Backup record','Recovery snapshot / Administrator copy','ChargeSpot / Backup register');
+          pdf.details([['Snapshot',backup.name],['Created',pdfDate(backup.created_at)],['Size',Math.ceil(backup.size/1024)+' KB'],['Recovery','Use Backup & restore in the administrator workspace.']]);
+          pdf.note('The database snapshot stays on the server for restoration. This PDF is a backup record and cannot be used as the database itself.');return pdfSend(res,pdf.bytes(),'backup-'+backup.created_at);
+        }
         if(path==='/api/admin/audit'&&method==='GET')return send(res,200,service.all('SELECT * FROM audit ORDER BY id DESC LIMIT 300'));
         m=path.match(/^\/api\/admin\/reservations\/([^/]+)\/cancel$/);if(m&&method==='POST'){const r=service.one('SELECT * FROM reservations WHERE id=?',m[1]);ensure(r&&r.status==='confirmed','Confirmed reservation not found.',404);service.tx(()=>service.cancelRecord(r,'cancelled',text(b.reason,'Operational reason',3,200),u.id));return send(res,200,{message:'Reservation cancelled without penalty.'});}
         m=path.match(/^\/api\/admin\/sessions\/([^/]+)\/(resolve|stop)$/);if(m&&method==='POST'){const s=service.one('SELECT * FROM sessions WHERE id=?',m[1]);ensure(s,'Session not found.',404);if(m[2]==='stop'){ensure(s.status==='charging','Session already ended.');service.tx(()=>service.finish(s,'Stopped by administrator'));}else{service.run('UPDATE sessions SET disputed=0 WHERE id=?',s.id);service.audit(u.id,'payment.dispute_resolved',s.id,{reason:text(b.reason,'Resolution',3,300)});service.notify(s.user_id,'Dispute reviewed',`${s.id}: ${b.reason}`);}return send(res,200,{message:'Session updated.'});}
@@ -111,8 +159,8 @@ export function createApp(options={}) {
       throw new AppError('Endpoint not found.',404);
     }catch(e){const integrity=/constraint|UNIQUE|already reserved|overlapping reservation/i.test(e.message);const status=e.status||(integrity?409:500);if(status===500)console.error(e);if(!res.headersSent)send(res,status,{error:status===500?'The request could not be completed. Please try again.':e.message});else res.end();}
   });
-  const timer=options.scheduler===false?null:setInterval(()=>{try{service.tick();if(service.clock()-service.lastBackup>86400000)service.backup();if(sessions.size>2000)sessions.clear();}catch(e){console.error('Scheduled task failed:',e.message);}},2000);
+  const timer=options.scheduler===false?null:setInterval(()=>{try{service.tick();flushPush().catch(error=>console.error('Push delivery failed:',error.message));if(service.clock()-service.lastBackup>86400000)service.backup();if(sessions.size>2000)sessions.clear();}catch(e){console.error('Scheduled task failed:',e.message);}},2000);
   timer?.unref();
   server.on('close',()=>{if(timer)clearInterval(timer);db.close();});
-  return {server,service,db};
+  return {server,service,db,flushPush};
 }

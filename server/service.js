@@ -18,7 +18,7 @@ export class ChargeSpot {
     this.db=db;this.dataDir=dataDir;this.clock=clock;this.iot=iot;this.payments=payments;
     this.offset=Number(this.one("SELECT value FROM settings WHERE key='clock_offset'")?.value||0);
     this.lastTick=this.now();this.lastBackup=0;
-    this.config={minMinutes:30,maxMinutes:240,horizonDays:7,graceMinutes:15,chargeNowGraceMinutes:5,maxActive:2,modifyCutoffMinutes:60,lateCancellationFee:0,noShowThreshold:3,noShowSuspensionHours:24};
+    this.config={minMinutes:30,maxMinutes:240,horizonDays:7,graceMinutes:15,chargeNowGraceMinutes:5,maxActive:2,modifyCutoffMinutes:0,reminderMinutes:10,lateCancellationFee:0,noShowThreshold:3,noShowSuspensionHours:24};
   }
   now(){return this.clock()+this.offset;}
   one(sql,...args){return this.db.prepare(sql).get(...args);}
@@ -26,7 +26,7 @@ export class ChargeSpot {
   run(sql,...args){return this.db.prepare(sql).run(...args);}
   tx(fn){this.db.exec('BEGIN IMMEDIATE');try{const result=fn();this.db.exec('COMMIT');return result;}catch(e){this.db.exec('ROLLBACK');throw e;}}
   audit(actor,action,entity,detail={}){this.run('INSERT INTO audit(actor_id,action,entity,detail,created_at) VALUES(?,?,?,?,?)',actor||null,action,String(entity),JSON.stringify(detail),this.now());}
-  notify(user,title,message){this.run('INSERT INTO notifications(user_id,title,message,created_at) VALUES(?,?,?,?)',user,title,message,this.now());}
+  notify(user,title,message){return Number(this.run('INSERT INTO notifications(user_id,title,message,created_at) VALUES(?,?,?,?)',user,title,message,this.now()).lastInsertRowid);}
   user(uid){const u=this.one('SELECT * FROM users WHERE id=?',Number(uid));ensure(u,'Account not found.',404);return u;}
   driver(u){ensure(u.role==='driver','This action requires a driver account.',403);}
   admin(u){ensure(u.role==='admin','Administrator access required.',403);}
@@ -50,6 +50,7 @@ export class ChargeSpot {
     ensure(!u||u.locked_until<=this.clock(),'Too many attempts. Try again in 15 minutes or reset your password.',429);
     if(!u||!verifyPassword(password,u.password)){if(u)this.run('UPDATE users SET failures=failures+1,locked_until=? WHERE id=?',u.failures+1>=5?this.clock()+15*MIN:0,u.id);throw new AppError('Email or password is incorrect.',401);}
     ensure(u.status!=='pending','Verify your account before signing in.',403);ensure(u.status==='active',`Account suspended: ${u.reason||'Contact your administrator.'}`,403);
+    if(b.role!==undefined){choices(b.role,['driver','admin'],'sign-in role');ensure(u.role===b.role,`This account is a ${u.role==='admin'?'administrator':'driver'}. Select the matching sign-in option.`,403);}
     this.run('UPDATE users SET failures=0,locked_until=0 WHERE id=?',u.id);return this.user(u.id);
   }
   updateProfile(u,b){this.driver(u);const {email,phone}=this.contact(b);const name=text(b.name,'Name',2,80);ensure(!this.one('SELECT id FROM users WHERE (email=? OR phone=?) AND id<>?',email,phone,u.id),'Email or mobile is already in use.',409);this.run('UPDATE users SET name=?,email=?,phone=? WHERE id=?',name,email,phone,u.id);this.audit(u.id,'profile.updated',u.id);return publicUser(this.user(u.id));}
@@ -68,11 +69,12 @@ export class ChargeSpot {
   stations(u,query={}){
     const lat=number(query.lat??24.766,'Latitude',-90,90),lng=number(query.lng??46.643,'Longitude',-180,180),radius=number(query.radius??100,'Distance',0.1,20000);
     const max=number(query.maxPrice??100,'Maximum price',0,100),connector=query.connector||'',search=(query.q||'').toLowerCase();
+    const vehicle=query.vehicle_id?this.own('vehicles',Number(query.vehicle_id),u):null;
     return this.all(`SELECT * FROM stations ${u.role==='admin'?'':'WHERE active=1'}`).map(s=>{
       const chargers=this.all('SELECT * FROM chargers WHERE station_id=?',s.id).map(c=>this.chargerView({...c,station_active:s.active}));
-      const match=chargers.filter(c=>(u.role==='admin'||c.active)&&(!connector||c.connector===connector)&&c.price_sar<=max&&(!query.available||query.available==='false'||c.status==='available'));
-      const distance=distanceKm(lat,lng,s.lat,s.lng);return {...s,chargers,distance:Math.round(distance*10)/10,travel_minutes:Math.max(1,Math.round(distance/35*60)),matching:match.length,available:match.filter(c=>c.status==='available').length,min_price:match.length?Math.min(...match.map(c=>c.price_sar)):null};
-    }).filter(s=>s.distance<=radius&&(!search||`${s.name} ${s.address}`.toLowerCase().includes(search))&&(u.role==='admin'||s.matching>0)).sort((a,b)=>a.distance-b.distance);
+      const match=chargers.filter(c=>(u.role==='admin'||c.active)&&(!connector||c.connector===connector)&&(!vehicle||c.connector===vehicle.connector&&c.power_type===vehicle.power_type)&&c.price_sar<=max&&(!query.available||query.available==='false'||c.status==='available'));
+      const distance=distanceKm(lat,lng,s.lat,s.lng);return {...s,chargers:u.role==='admin'?chargers:match,booking_chargers:chargers.filter(c=>c.active),distance:Math.round(distance*10)/10,travel_minutes:Math.max(1,Math.round(distance/35*60)),matching:match.length,available:match.filter(c=>c.status==='available').length,min_price:match.length?Math.min(...match.map(c=>c.price_sar)):null};
+    }).filter(s=>(u.role==='admin'||s.distance<=radius)&&(!search||`${s.name} ${s.address}`.toLowerCase().includes(search))&&(u.role==='admin'||s.matching>0)).sort((a,b)=>a.distance-b.distance);
   }
   validateWindow(start,end){const now=this.now();ensure(start>=now-1000,'Start time cannot be in the past.');const duration=(end-start)/MIN;ensure(duration>=this.config.minMinutes&&duration<=this.config.maxMinutes,'Choose a duration of 30 minutes to 4 hours.');ensure(start<=now+this.config.horizonDays*DAY,'Bookings can be made up to 7 days ahead.');}
   openHours(c,start,end){const [open,close]=c.hours.split('-').map(x=>{const [h,m]=x.split(':').map(Number);return h*60+m;});const local=t=>new Date(t+3*HOUR);const a=local(start),b=local(end-1);const am=a.getUTCHours()*60+a.getUTCMinutes(),bm=b.getUTCHours()*60+b.getUTCMinutes();ensure(a.toISOString().slice(0,10)===b.toISOString().slice(0,10)||open===0&&close===1440,'Time window crosses the station opening hours.');ensure(am>=open&&bm<close,'Selected time is outside station opening hours (Riyadh time).');}
@@ -84,7 +86,15 @@ export class ChargeSpot {
   validateBooking(u,b,exclude){
     this.driver(u);this.eligible(u,exclude);const c=this.charger(b.charger_id),v=this.own('vehicles',Number(b.vehicle_id),u);
     const start=b.charge_now===true?this.now():Number(b.start_at),end=b.charge_now===true?start+number(b.duration??60,'Duration',30,240)*MIN:Number(b.end_at);
-    ensure(Number.isFinite(start)&&Number.isFinite(end),'Enter a valid start and end time.');this.validateWindow(start,end);this.openHours(c,start,end);
+    ensure(Number.isFinite(start)&&Number.isFinite(end),'Enter a valid start and end time.');
+    const previous=exclude?this.own('reservations',exclude,u):null;
+    // A confirmed booking may retain its original start during the check-in
+    // grace period. Moving the start still requires a current/future time.
+    if(previous&&previous.start_at===start&&start<this.now()){
+      ensure(end>this.now(),'The reservation has ended.');
+      ensure(end-start>=30*MIN&&end-start<=240*MIN,'Choose a duration of 30 minutes to 4 hours.');
+    }else this.validateWindow(start,end);
+    this.openHours(c,start,end);
     ensure(v.connector===c.connector&&v.power_type===c.power_type,`Vehicle ${v.connector} / ${v.power_type} is incompatible with charger ${c.connector} / ${c.power_type}.`);
     ensure(c.active&&c.station_active&&!c.manual_fault&&c.physical_status==='available'&&this.now()-c.last_heartbeat<90000,'Charger is unavailable or sensor data is stale.',409);
     ensure(!this.one('SELECT id FROM maintenance WHERE charger_id=? AND start_at<? AND end_at>?',c.id,end,start),'Charger is scheduled for maintenance during this window.',409);
@@ -94,10 +104,10 @@ export class ChargeSpot {
     return {c,v,start,end};
   }
   reserve(u,b,rid){this.sweep();return this.tx(()=>{
-    let old;if(rid){old=this.own('reservations',rid,u);ensure(old.status==='confirmed','Only a confirmed reservation can be modified.');ensure(old.start_at-this.now()>this.config.modifyCutoffMinutes*MIN,'Modifications close 1 hour before the reservation. Cancellation remains available.');}
+    let old;if(rid){old=this.own('reservations',rid,u);ensure(old.status==='confirmed','Only a confirmed reservation can be modified.');}
     const {c,v,start,end}=this.validateBooking(u,b,rid);const reservationId=rid||id('CS'),code=old?.code||String(randomInt(100000,1000000));
     const grace=b.charge_now===true?5:15,tariff=old?.charger_id===c.id?old.tariff:c.price;
-    if(rid)this.run('UPDATE reservations SET charger_id=?,vehicle_id=?,start_at=?,end_at=?,tariff=?,grace=?,reminder_sent=0 WHERE id=?',c.id,v.id,start,end,tariff,grace,rid);
+    if(rid)this.run('UPDATE reservations SET charger_id=?,vehicle_id=?,start_at=?,end_at=?,tariff=?,grace=?,reminder_sent=? WHERE id=?',c.id,v.id,start,end,tariff,grace,old.start_at===start?old.reminder_sent:0,rid);
     else this.run('INSERT INTO reservations(id,user_id,charger_id,vehicle_id,start_at,end_at,code,tariff,grace,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)',reservationId,u.id,c.id,v.id,start,end,code,tariff,grace,this.now());
     this.audit(u.id,old?'reservation.modified':'reservation.created',reservationId,{charger:c.id,start,end,tariff});this.notify(u.id,old?'Reservation updated':'Reservation confirmed',`${reservationId} · ${c.station_name}, ${c.label}. Check in within ${grace} minutes of your start time. Code ${code}.`);
     return this.own('reservations',reservationId,u);
@@ -133,7 +143,7 @@ export class ChargeSpot {
     if(result.status==='paid'){this.run("UPDATE sessions SET status='settled' WHERE id=?",sid);this.notify(u.id,'Payment confirmed',`Receipt ${pid} · SAR ${(s.cost/100).toFixed(2)}. No real money was charged.`);}else this.notify(u.id,'Payment incomplete',`${sid}: ${result.status==='timeout'?'Gateway timed out. It did not charge your test method.':'Test payment declined.'} Try another test method in History.`);
     this.audit(u.id,'payment.'+result.status,pid);return this.one('SELECT * FROM payments WHERE id=?',pid);
   });}
-  history(u){return {reservations:this.all('SELECT r.*,c.label charger_label,c.station_id,s.name station_name,v.name vehicle_name FROM reservations r JOIN chargers c ON c.id=r.charger_id JOIN stations s ON s.id=c.station_id JOIN vehicles v ON v.id=r.vehicle_id WHERE r.user_id=? ORDER BY r.created_at DESC',u.id),sessions:this.all('SELECT se.*,c.label charger_label,c.power,s.name station_name,r.end_at planned_end FROM sessions se JOIN chargers c ON c.id=se.charger_id JOIN stations s ON s.id=c.station_id JOIN reservations r ON r.id=se.reservation_id WHERE se.user_id=? ORDER BY se.start_at DESC',u.id),payments:this.all('SELECT * FROM payments WHERE user_id=? ORDER BY created_at DESC',u.id)};}
+  history(u){return {reservations:this.all('SELECT r.*,c.label charger_label,c.station_id,s.name station_name,s.lat station_lat,s.lng station_lng,s.address station_address,v.name vehicle_name FROM reservations r JOIN chargers c ON c.id=r.charger_id JOIN stations s ON s.id=c.station_id JOIN vehicles v ON v.id=r.vehicle_id WHERE r.user_id=? ORDER BY r.created_at DESC',u.id),sessions:this.all('SELECT se.*,c.label charger_label,c.power,s.name station_name,r.end_at planned_end FROM sessions se JOIN chargers c ON c.id=se.charger_id JOIN stations s ON s.id=c.station_id JOIN reservations r ON r.id=se.reservation_id WHERE se.user_id=? ORDER BY se.start_at DESC',u.id),payments:this.all('SELECT * FROM payments WHERE user_id=? ORDER BY created_at DESC',u.id)};}
   cancelCharger(cid,reason,actor){for(const r of this.all("SELECT * FROM reservations WHERE charger_id=? AND status='confirmed'",cid))this.cancelRecord(r,'cancelled',reason,actor);}
   saveStation(u,b,sid){this.admin(u);if(sid)ensure(this.one('SELECT id FROM stations WHERE id=?',Number(sid)),'Station not found.',404);
     const hours=text(b.hours,'Opening hours',11,11);ensure(/^([01]\d|2[0-3]):[0-5]\d-(([01]\d|2[0-3]):[0-5]\d|24:00)$/.test(hours),'Use opening hours HH:MM-HH:MM.');const [a,z]=hours.split('-');ensure(a<z,'Closing time must follow opening time. Overnight hours use 00:00-24:00.');
@@ -173,7 +183,12 @@ export class ChargeSpot {
       if(state==='out_of_service'){this.cancelRecord(r,'cancelled','Charger unavailable. No no-show penalty.');continue;}
       this.cancelRecord(r,'no_show',`No check-in within ${r.grace} minutes.`);this.run('UPDATE users SET no_shows=no_shows+1 WHERE id=?',r.user_id);const user=this.user(r.user_id);if(user.no_shows>=this.config.noShowThreshold)this.run('UPDATE users SET suspended_until=? WHERE id=?',now+this.config.noShowSuspensionHours*HOUR,user.id);
     }
-    for(const r of this.all("SELECT * FROM reservations WHERE status='confirmed' AND reminder_sent=0 AND start_at-?<=? AND start_at+grace*60000>?",30*MIN,now,now)){this.notify(r.user_id,'Charging reminder',`${r.id} starts soon. Check-in code ${r.code}. Your grace period is ${r.grace} minutes.`);this.run('UPDATE reservations SET reminder_sent=1 WHERE id=?',r.id);}
+    for(const r of this.all("SELECT r.*,s.name station_name,c.label charger_label FROM reservations r JOIN chargers c ON c.id=r.charger_id JOIN stations s ON s.id=c.station_id WHERE r.status='confirmed' AND r.reminder_sent=0 AND r.start_at-?<=? AND r.start_at>?",10*MIN,now,now)){
+      const minutes=Math.max(1,Math.ceil((r.start_at-now)/MIN));
+      const nid=this.notify(r.user_id,'Charging reminder',`${r.station_name} / ${r.charger_label} starts in ${minutes} minutes. Check-in code: ${r.code}. Reservation ${r.id}.`);
+      this.run('INSERT OR IGNORE INTO push_deliveries(subscription_id,notification_id,reservation_id,start_at) SELECT id,?,?,? FROM push_subscriptions WHERE user_id=?',nid,r.id,r.start_at,r.user_id);
+      this.run('UPDATE reservations SET reminder_sent=1 WHERE id=?',r.id);
+    }
     for(const u of this.all("SELECT id FROM users WHERE status='pending' AND created_at<?",now-7*DAY)){this.run('DELETE FROM tokens WHERE user_id=?',u.id);this.run('DELETE FROM users WHERE id=?',u.id);}
   });}
   tick(){const now=this.now(),last=this.lastTick;this.lastTick=now;
@@ -208,7 +223,9 @@ export class ChargeSpot {
     const currentVersion=this.one('SELECT coalesce(max(token_version),0) n FROM users').n;
     const safety=this.backup(u);this.db.prepare('ATTACH DATABASE ? AS restored').run(path);
     const tables=['users','tokens','vehicles','methods','stations','chargers','reservations','maintenance','sessions','payments','notifications','audit','settings'];
-    try{this.tx(()=>{this.db.exec('PRAGMA defer_foreign_keys=ON');for(const t of [...tables].reverse())this.db.exec(`DELETE FROM main.${t}`);for(const t of tables)this.db.exec(`INSERT INTO main.${t} SELECT * FROM restored.${t}`);const nextVersion=Math.max(currentVersion,this.one('SELECT coalesce(max(token_version),0) n FROM users').n)+1;this.run('UPDATE users SET token_version=?',nextVersion);this.audit(u.id,'backup.restored',b.name,{safety:safety.name});});}finally{this.db.exec('DETACH DATABASE restored');}
+    // Device subscriptions are intentionally revoked on restore. Old queued
+    // reminders must not be delivered for a restored/cancelled booking.
+    try{this.tx(()=>{this.db.exec('PRAGMA defer_foreign_keys=ON');this.run('DELETE FROM push_deliveries');this.run('DELETE FROM push_subscriptions');for(const t of [...tables].reverse())this.db.exec(`DELETE FROM main.${t}`);for(const t of tables)this.db.exec(`INSERT INTO main.${t} SELECT * FROM restored.${t}`);const nextVersion=Math.max(currentVersion,this.one('SELECT coalesce(max(token_version),0) n FROM users').n)+1;this.run('UPDATE users SET token_version=?',nextVersion);this.audit(u.id,'backup.restored',b.name,{safety:safety.name});});}finally{this.db.exec('DETACH DATABASE restored');}
     this.offset=Number(this.one("SELECT value FROM settings WHERE key='clock_offset'")?.value||0);this.lastTick=this.now();this.tick();return {message:'Backup restored and all sessions signed out.',safety:safety.name};
   }
 }

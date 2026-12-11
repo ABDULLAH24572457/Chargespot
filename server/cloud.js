@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createApp } from './app.js';
 import { opaque } from './security.js';
+import { pendingPush, deliverPush, recordPushResults } from './push.js';
 
 const STATE='state-v1';
 const backupName=/^chargespot-\d+-\d+\.sqlite$/;
@@ -29,7 +30,7 @@ function dispatch(server,url,method,headers,body){
 // The complete SQLite snapshot is the unit of optimistic concurrency. A response
 // is returned only after its snapshot wins an atomic conditional Blob write.
 // Competing invocations retry from fresh state and re-run all booking checks.
-export function createCloudHandler({store,clock=()=>Date.now(),maxAttempts=10}={}){
+export function createCloudHandler({store,clock=()=>Date.now(),maxAttempts=10,pushSender}={}){
   if(!store)throw new Error('A durable store is required.');
   return async function handle(request,{scheduled=false}={}){
     try{
@@ -52,17 +53,22 @@ export function createCloudHandler({store,clock=()=>Date.now(),maxAttempts=10}={
           if(saved)writeFileSync(database,Buffer.from(saved.database,'base64'));
           const rateLimits=new Map((saved?.rateLimits||[]).filter(([,v])=>v.until>clock()));
           const secret=saved?.secret||opaque();
-          runtime=createApp({dataDir:root,database,secret,clock,rateLimits,scheduler:false,production:false,secureCookies:true});
+          runtime=createApp({dataDir:root,database,secret,clock,rateLimits,scheduler:false,tickOnRead:false,production:false,secureCookies:true});
           const s=runtime.service;
+          const beforeChanges=s.one('SELECT total_changes() n').n;
           if(saved?.lastTick!==undefined)s.lastTick=Math.min(s.now(),saved.lastTick);
-          s.tick();
+          // Reading a quiet workspace does not need a full database upload.
+          // Catch up immediately for a live session or a due reminder/no-show.
+          const tickDue=scheduled||!saved||s.now()-s.lastTick>=30000||s.one("SELECT id FROM sessions WHERE status='charging'")||s.one("SELECT id FROM reservations WHERE status='confirmed' AND ((reminder_sent=0 AND start_at-600000<=? AND start_at>?) OR start_at+grace*60000<=?)",s.now(),s.now(),s.now());
+          if(tickDue)s.tick();
           // Backup bytes remain separate immutable objects. Only admin backup
           // operations need to restore them into this invocation's temporary disk.
-          const backupOperation=scheduled||url.pathname.startsWith('/api/admin/backups')||url.pathname==='/api/admin/restore';
+          const backupOperation=scheduled||url.pathname.startsWith('/api/admin/backups')||url.pathname==='/api/admin/restore'||url.pathname==='/api/workspace'&&url.searchParams.get('page')==='backups';
           const descriptors=[...(saved?.backups||[])];
           if(backupOperation){
             mkdirSync(backupDir,{recursive:true});
             for(const item of descriptors){
+              if(scheduled)continue;
               if(!backupName.test(item.name)||!item.key.startsWith('backups/'))throw new Error('Invalid stored backup reference.');
               const bytes=await store.get(item.key,{type:'arrayBuffer',consistency:'strong'});
               if(!bytes)throw new Error('A referenced backup is unavailable.');
@@ -82,11 +88,20 @@ export function createCloudHandler({store,clock=()=>Date.now(),maxAttempts=10}={
             }
           }
           const nextTick=s.lastTick;
+          const jobs=pendingPush(s);
+          // Lease each delivery in the winning snapshot. Other invocations will
+          // not send it while the request is contacting the push provider.
+          for(const job of jobs)s.run('UPDATE push_deliveries SET retry_at=? WHERE id=?',clock()+60000,job.id);
+          const changed=s.one('SELECT total_changes() n').n!==beforeChanges;
           // Closing checkpoints the WAL into the file before it is uploaded.
           runtime.db.close();runtime=null;
-          const next={version:1,secret,database:readFileSync(database).toString('base64'),lastTick:nextTick,lastBackup,backups:descriptors,rateLimits:[...rateLimits].slice(-2000)};
+          if(saved&&saved.schemaVersion===2&&!scheduled&&request.method==='GET'&&!changed)return response;
+          const next={version:1,schemaVersion:2,secret,database:readFileSync(database).toString('base64'),lastTick:nextTick,lastBackup,backups:descriptors,rateLimits:[...rateLimits].slice(-2000)};
           const result=await store.setJSON(STATE,next,previous?{onlyIfMatch:previous.etag}:{onlyIfNew:true});
-          if(result.modified)return response;
+          if(result.modified){
+            if(jobs.length){try{const results=await deliverPush(jobs,secret,pushSender);await saveDeliveryResults(store,results,clock);}catch(error){console.error('Push status save failed:',error.message);}}
+            return response;
+          }
         }finally{
           if(runtime)runtime.db.close();
           // root is created by mkdtemp directly under the OS temp directory.
@@ -99,4 +114,20 @@ export function createCloudHandler({store,clock=()=>Date.now(),maxAttempts=10}={
       return jsonError('The server could not load or save application data. Please try again shortly.');
     }
   };
+}
+
+async function saveDeliveryResults(store,results,clock){
+  for(let attempt=0;attempt<10;attempt++){
+    const latest=await store.getWithMetadata(STATE,{type:'json',consistency:'strong'});if(!latest)return;
+    const root=mkdtempSync(join(tmpdir(),'chargespot-push-'));let runtime;
+    try{
+      const database=join(root,'chargespot.sqlite');writeFileSync(database,Buffer.from(latest.data.database,'base64'));
+      runtime=createApp({dataDir:root,database,secret:latest.data.secret,clock,scheduler:false,tickOnRead:false,seed:false});
+      recordPushResults(runtime.service,results);runtime.db.close();runtime=null;
+      const result=await store.setJSON(STATE,{...latest.data,database:readFileSync(database).toString('base64')},{onlyIfMatch:latest.etag});
+      if(result.modified)return;
+    }finally{if(runtime)runtime.db.close();rmSync(root,{recursive:true,force:true});}
+  }
+  // The lease expires after a minute. Maintenance can retry without losing the
+  // original notification, and the browser notification tag replaces duplicates.
 }
