@@ -156,3 +156,14 @@ VAPID keys are derived on the server from the existing private application signi
 `server/push.js` implements RFC 8291 encryption and RFC 8292 VAPID using Node crypto. `server/pdf.js` creates vector PDFs with the licensed DejaVu fonts in `server/fonts/`. Netlify must bundle that font directory (configured in `netlify.toml`).
 
 Local automated checks cover the updated booking/filter rules, role selection, shared station directory, PDF responses, Web Push encryption/signatures, concurrent push leases and durable send status. They do not establish delivery to a real phone or the performance of a live Netlify deploy.
+
+
+
+
+## Team 4
+
+- Nawaf Almutiri
+- Abdullah Al Hussain
+- Muwaffag Alghamdi
+- Saleh Alhusan
+- Abdulwahab Altuwijri
