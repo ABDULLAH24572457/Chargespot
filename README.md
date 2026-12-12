@@ -157,6 +157,9 @@ VAPID keys are derived on the server from the existing private application signi
 
 Local automated checks cover the updated booking/filter rules, role selection, shared station directory, PDF responses, Web Push encryption/signatures, concurrent push leases and durable send status. They do not establish delivery to a real phone or the performance of a live Netlify deploy.
 
+## Acknowledgements
+
+Team 4 would like to thank Prof. Gufran Ahmad Ansari for his guidance throughout this course project.
 
 
 
